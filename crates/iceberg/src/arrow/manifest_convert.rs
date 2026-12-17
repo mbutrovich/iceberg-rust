@@ -23,10 +23,13 @@
 //! [`read_manifest_list`]: crate::arrow::read_manifest_list
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, Int64Type};
-use arrow_array::{Array, ArrayRef, MapArray, RecordBatch, StructArray};
+use arrow_array::{Array, ArrayRef, Int32Array, Int64Array, MapArray, RecordBatch};
+use arrow_buffer::{ArrowNativeType, OffsetBuffer};
+use arrow_schema::{DataType, Fields, Schema as ArrowSchema};
 use serde_bytes::ByteBuf;
 
 use crate::Result;
@@ -48,6 +51,10 @@ pub(crate) enum StatsFields<'a> {
 }
 
 impl StatsFields<'_> {
+    fn is_empty(&self) -> bool {
+        matches!(self, StatsFields::Only(ids) if ids.is_empty())
+    }
+
     fn contains(&self, field_id: i32) -> bool {
         match self {
             StatsFields::All => true,
@@ -56,9 +63,10 @@ impl StatsFields<'_> {
     }
 }
 
-fn column<'a>(columns: &'a StructArray, name: &str) -> Result<&'a ArrayRef> {
-    columns
-        .column_by_name(name)
+fn index(fields: &Fields, name: &str) -> Result<usize> {
+    fields
+        .find(name)
+        .map(|(index, _)| index)
         .ok_or_else(|| invalid_data!("manifest batch has no {name} column"))
 }
 
@@ -86,22 +94,55 @@ fn unsigned(value: i64, name: &str) -> Result<u64> {
     u64::try_from(value).map_err(|_| invalid_data!("manifest field {name} is negative: {value}"))
 }
 
+/// A `map<int, _>` column, read by offsets so that a row needs no slice.
+struct MapColumn<'a> {
+    map: &'a MapArray,
+    offsets: &'a OffsetBuffer<i32>,
+    keys: &'a Int32Array,
+    values: &'a ArrayRef,
+}
+
+impl<'a> MapColumn<'a> {
+    fn try_new(array: &'a ArrayRef, name: &str) -> Result<Self> {
+        let map = array
+            .as_map_opt()
+            .ok_or_else(|| invalid_data!("manifest column {name} is not a map"))?;
+        Ok(Self {
+            map,
+            offsets: map.offsets(),
+            keys: map
+                .keys()
+                .as_primitive_opt::<Int32Type>()
+                .ok_or_else(|| invalid_data!("manifest column {name} has non-int keys"))?,
+            values: map.values(),
+        })
+    }
+
+    /// The positions of `row`'s entries in `keys` and `values`, empty for a
+    /// null map.
+    fn entries(&self, row: usize) -> Range<usize> {
+        if self.map.is_null(row) {
+            return 0..0;
+        }
+        // `OffsetBuffer` guarantees non-negative, increasing offsets.
+        self.offsets[row].as_usize()..self.offsets[row + 1].as_usize()
+    }
+}
+
 /// The entries of a `map<int, long>` column in `row`, kept for `fields`.
 fn long_map(
-    map: &MapArray,
+    map: &MapColumn,
     row: usize,
     fields: StatsFields,
     name: &str,
 ) -> Result<HashMap<i32, u64>> {
-    if map.is_null(row) {
+    if fields.is_empty() {
         return Ok(HashMap::new());
     }
-    let entries = map.value(row);
-    let keys = entries.column(0).as_primitive::<Int32Type>();
-    let values = entries.column(1).as_primitive::<Int64Type>();
+    let values = map.values.as_primitive::<Int64Type>();
     let mut out = HashMap::new();
-    for i in 0..entries.len() {
-        let key = keys.value(i);
+    for i in map.entries(row) {
+        let key = map.keys.value(i);
         if fields.contains(key) {
             out.insert(key, unsigned(values.value(i), name)?);
         }
@@ -113,20 +154,18 @@ fn long_map(
 /// `schema`. Bounds of fields the schema doesn't have are skipped, as
 /// `Manifest::parse_avro` skips them.
 fn bounds(
-    map: &MapArray,
+    map: &MapColumn,
     row: usize,
     schema: &Schema,
     fields: StatsFields,
 ) -> Result<HashMap<i32, Datum>> {
-    if map.is_null(row) {
+    if fields.is_empty() {
         return Ok(HashMap::new());
     }
-    let entries = map.value(row);
-    let keys = entries.column(0).as_primitive::<Int32Type>();
-    let values = entries.column(1).as_binary::<i32>();
+    let values = map.values.as_binary::<i32>();
     let mut out = HashMap::new();
-    for i in 0..entries.len() {
-        let key = keys.value(i);
+    for i in map.entries(row) {
+        let key = map.keys.value(i);
         if !fields.contains(key) {
             continue;
         }
@@ -166,6 +205,86 @@ fn int_list(array: &ArrayRef, row: usize) -> Option<Vec<i32>> {
     })
 }
 
+/// Where each column of a manifest entry batch sits, and the type of its
+/// partition column. Every batch of one manifest has the same schema, so a
+/// cached manifest resolves this once instead of once per batch.
+#[derive(Debug)]
+pub(crate) struct ManifestEntryLayout {
+    columns: usize,
+    status: usize,
+    snapshot_id: usize,
+    sequence_number: usize,
+    file_sequence_number: usize,
+    data_file: usize,
+    content: usize,
+    file_path: usize,
+    file_format: usize,
+    partition: usize,
+    record_count: usize,
+    file_size_in_bytes: usize,
+    column_sizes: usize,
+    value_counts: usize,
+    null_value_counts: usize,
+    nan_value_counts: usize,
+    lower_bounds: usize,
+    upper_bounds: usize,
+    key_metadata: usize,
+    split_offsets: usize,
+    equality_ids: usize,
+    sort_order_id: usize,
+    first_row_id: usize,
+    referenced_data_file: usize,
+    content_offset: usize,
+    content_size_in_bytes: usize,
+    partition_type: StructType,
+}
+
+impl ManifestEntryLayout {
+    /// The layout of batches with `schema`, whose partition column has
+    /// `partition_type`.
+    pub(crate) fn try_new(schema: &ArrowSchema, partition_type: StructType) -> Result<Self> {
+        let top = schema.fields();
+        let data_file = match top[index(top, "data_file")?].data_type() {
+            DataType::Struct(fields) => fields,
+            _ => return Err(invalid_data!("manifest column data_file is not a struct")),
+        };
+        Ok(Self {
+            columns: top.len(),
+            status: index(top, "status")?,
+            snapshot_id: index(top, "snapshot_id")?,
+            sequence_number: index(top, "sequence_number")?,
+            file_sequence_number: index(top, "file_sequence_number")?,
+            data_file: index(top, "data_file")?,
+            content: index(data_file, "content")?,
+            file_path: index(data_file, "file_path")?,
+            file_format: index(data_file, "file_format")?,
+            partition: index(data_file, "partition")?,
+            record_count: index(data_file, "record_count")?,
+            file_size_in_bytes: index(data_file, "file_size_in_bytes")?,
+            column_sizes: index(data_file, "column_sizes")?,
+            value_counts: index(data_file, "value_counts")?,
+            null_value_counts: index(data_file, "null_value_counts")?,
+            nan_value_counts: index(data_file, "nan_value_counts")?,
+            lower_bounds: index(data_file, "lower_bounds")?,
+            upper_bounds: index(data_file, "upper_bounds")?,
+            key_metadata: index(data_file, "key_metadata")?,
+            split_offsets: index(data_file, "split_offsets")?,
+            equality_ids: index(data_file, "equality_ids")?,
+            sort_order_id: index(data_file, "sort_order_id")?,
+            first_row_id: index(data_file, "first_row_id")?,
+            referenced_data_file: index(data_file, "referenced_data_file")?,
+            content_offset: index(data_file, "content_offset")?,
+            content_size_in_bytes: index(data_file, "content_size_in_bytes")?,
+            partition_type,
+        })
+    }
+
+    /// The type of the partition column, as the manifest was written.
+    pub(crate) fn partition_type(&self) -> &StructType {
+        &self.partition_type
+    }
+}
+
 /// The columns of a manifest entry batch, resolved once per batch.
 pub(crate) struct ManifestEntryColumns<'a> {
     status: &'a ArrayRef,
@@ -178,12 +297,12 @@ pub(crate) struct ManifestEntryColumns<'a> {
     partitions: Vec<Option<Literal>>,
     record_count: &'a ArrayRef,
     file_size_in_bytes: &'a ArrayRef,
-    column_sizes: &'a MapArray,
-    value_counts: &'a MapArray,
-    null_value_counts: &'a MapArray,
-    nan_value_counts: &'a MapArray,
-    lower_bounds: &'a MapArray,
-    upper_bounds: &'a MapArray,
+    column_sizes: MapColumn<'a>,
+    value_counts: MapColumn<'a>,
+    null_value_counts: MapColumn<'a>,
+    nan_value_counts: MapColumn<'a>,
+    lower_bounds: MapColumn<'a>,
+    upper_bounds: MapColumn<'a>,
     key_metadata: &'a ArrayRef,
     split_offsets: &'a ArrayRef,
     equality_ids: &'a ArrayRef,
@@ -195,40 +314,61 @@ pub(crate) struct ManifestEntryColumns<'a> {
 }
 
 impl<'a> ManifestEntryColumns<'a> {
-    /// Resolves the columns of `batch`, whose partition column has
-    /// `partition_type`.
-    pub(crate) fn try_new(batch: &'a RecordBatch, partition_type: &StructType) -> Result<Self> {
-        let data_file = batch_column(batch, "data_file")?.as_struct();
-        let map = |name: &str| -> Result<&'a MapArray> {
-            column(data_file, name)?
-                .as_map_opt()
-                .ok_or_else(|| invalid_data!("manifest column {name} is not a map"))
-        };
+    /// Resolves the columns of `batch`, whose schema `layout` describes.
+    pub(crate) fn try_new(batch: &'a RecordBatch, layout: &ManifestEntryLayout) -> Result<Self> {
+        if batch.num_columns() != layout.columns {
+            return Err(invalid_data!("manifest batch does not match its layout"));
+        }
+        let data_file = batch
+            .column(layout.data_file)
+            .as_struct_opt()
+            .ok_or_else(|| invalid_data!("manifest column data_file is not a struct"))?;
         Ok(Self {
-            status: batch_column(batch, "status")?,
-            snapshot_id: batch_column(batch, "snapshot_id")?,
-            sequence_number: batch_column(batch, "sequence_number")?,
-            file_sequence_number: batch_column(batch, "file_sequence_number")?,
-            content: column(data_file, "content")?,
-            file_path: column(data_file, "file_path")?,
-            file_format: column(data_file, "file_format")?,
-            partitions: arrow_struct_to_literal(column(data_file, "partition")?, partition_type)?,
-            record_count: column(data_file, "record_count")?,
-            file_size_in_bytes: column(data_file, "file_size_in_bytes")?,
-            column_sizes: map("column_sizes")?,
-            value_counts: map("value_counts")?,
-            null_value_counts: map("null_value_counts")?,
-            nan_value_counts: map("nan_value_counts")?,
-            lower_bounds: map("lower_bounds")?,
-            upper_bounds: map("upper_bounds")?,
-            key_metadata: column(data_file, "key_metadata")?,
-            split_offsets: column(data_file, "split_offsets")?,
-            equality_ids: column(data_file, "equality_ids")?,
-            sort_order_id: column(data_file, "sort_order_id")?,
-            first_row_id: column(data_file, "first_row_id")?,
-            referenced_data_file: column(data_file, "referenced_data_file")?,
-            content_offset: column(data_file, "content_offset")?,
-            content_size_in_bytes: column(data_file, "content_size_in_bytes")?,
+            status: batch.column(layout.status),
+            snapshot_id: batch.column(layout.snapshot_id),
+            sequence_number: batch.column(layout.sequence_number),
+            file_sequence_number: batch.column(layout.file_sequence_number),
+            content: data_file.column(layout.content),
+            file_path: data_file.column(layout.file_path),
+            file_format: data_file.column(layout.file_format),
+            partitions: arrow_struct_to_literal(
+                data_file.column(layout.partition),
+                &layout.partition_type,
+            )?,
+            record_count: data_file.column(layout.record_count),
+            file_size_in_bytes: data_file.column(layout.file_size_in_bytes),
+            column_sizes: MapColumn::try_new(
+                data_file.column(layout.column_sizes),
+                "column_sizes",
+            )?,
+            value_counts: MapColumn::try_new(
+                data_file.column(layout.value_counts),
+                "value_counts",
+            )?,
+            null_value_counts: MapColumn::try_new(
+                data_file.column(layout.null_value_counts),
+                "null_value_counts",
+            )?,
+            nan_value_counts: MapColumn::try_new(
+                data_file.column(layout.nan_value_counts),
+                "nan_value_counts",
+            )?,
+            lower_bounds: MapColumn::try_new(
+                data_file.column(layout.lower_bounds),
+                "lower_bounds",
+            )?,
+            upper_bounds: MapColumn::try_new(
+                data_file.column(layout.upper_bounds),
+                "upper_bounds",
+            )?,
+            key_metadata: data_file.column(layout.key_metadata),
+            split_offsets: data_file.column(layout.split_offsets),
+            equality_ids: data_file.column(layout.equality_ids),
+            sort_order_id: data_file.column(layout.sort_order_id),
+            first_row_id: data_file.column(layout.first_row_id),
+            referenced_data_file: data_file.column(layout.referenced_data_file),
+            content_offset: data_file.column(layout.content_offset),
+            content_size_in_bytes: data_file.column(layout.content_size_in_bytes),
         })
     }
 
@@ -271,12 +411,12 @@ impl<'a> ManifestEntryColumns<'a> {
                 required(opt_i64(self.file_size_in_bytes, row), "file_size_in_bytes")?,
                 "file_size_in_bytes",
             )?,
-            column_sizes: long_map(self.column_sizes, row, fields, "column_sizes")?,
-            value_counts: long_map(self.value_counts, row, fields, "value_counts")?,
-            null_value_counts: long_map(self.null_value_counts, row, fields, "null_value_counts")?,
-            nan_value_counts: long_map(self.nan_value_counts, row, fields, "nan_value_counts")?,
-            lower_bounds: bounds(self.lower_bounds, row, schema, fields)?,
-            upper_bounds: bounds(self.upper_bounds, row, schema, fields)?,
+            column_sizes: long_map(&self.column_sizes, row, fields, "column_sizes")?,
+            value_counts: long_map(&self.value_counts, row, fields, "value_counts")?,
+            null_value_counts: long_map(&self.null_value_counts, row, fields, "null_value_counts")?,
+            nan_value_counts: long_map(&self.nan_value_counts, row, fields, "nan_value_counts")?,
+            lower_bounds: bounds(&self.lower_bounds, row, schema, fields)?,
+            upper_bounds: bounds(&self.upper_bounds, row, schema, fields)?,
             key_metadata: key_metadata
                 .is_valid(row)
                 .then(|| key_metadata.value(row).to_vec()),
@@ -306,18 +446,45 @@ pub(crate) fn manifest_files(
     batch: &RecordBatch,
     keep: impl Fn(usize) -> bool,
 ) -> Result<Vec<ManifestFile>> {
+    let i32_column = |name: &str| -> Result<&Int32Array> {
+        batch_column(batch, name)?
+            .as_primitive_opt::<Int32Type>()
+            .ok_or_else(|| invalid_data!("manifest list column {name} is not an int"))
+    };
+    let i64_column = |name: &str| -> Result<&Int64Array> {
+        batch_column(batch, name)?
+            .as_primitive_opt::<Int64Type>()
+            .ok_or_else(|| invalid_data!("manifest list column {name} is not a long"))
+    };
     let manifest_path = batch_column(batch, "manifest_path")?.as_string::<i32>();
     let partitions = batch_column(batch, "partitions")?.as_list::<i32>();
     let key_metadata = batch_column(batch, "key_metadata")?.as_binary::<i32>();
-    let count = |name: &str, row: usize| -> Result<Option<u32>> {
-        opt_i32(batch_column(batch, name)?, row)
+    let manifest_length = i64_column("manifest_length")?;
+    let partition_spec_id = i32_column("partition_spec_id")?;
+    let content = i32_column("content")?;
+    let sequence_number = i64_column("sequence_number")?;
+    let min_sequence_number = i64_column("min_sequence_number")?;
+    let added_snapshot_id = i64_column("added_snapshot_id")?;
+    let file_counts = [
+        ("added_files_count", i32_column("added_files_count")?),
+        ("existing_files_count", i32_column("existing_files_count")?),
+        ("deleted_files_count", i32_column("deleted_files_count")?),
+    ];
+    let row_counts = [
+        ("added_rows_count", i64_column("added_rows_count")?),
+        ("existing_rows_count", i64_column("existing_rows_count")?),
+        ("deleted_rows_count", i64_column("deleted_rows_count")?),
+    ];
+    let first_row_id = i64_column("first_row_id")?;
+    let get_i32 = |array: &Int32Array, row: usize| array.is_valid(row).then(|| array.value(row));
+    let get_i64 = |array: &Int64Array, row: usize| array.is_valid(row).then(|| array.value(row));
+    let count = |(name, array): (&str, &Int32Array), row: usize| -> Result<Option<u32>> {
+        get_i32(array, row)
             .map(|v| u32::try_from(v).map_err(|_| invalid_data!("{name} is negative: {v}")))
             .transpose()
     };
-    let rows = |name: &str, row: usize| -> Result<Option<u64>> {
-        opt_i64(batch_column(batch, name)?, row)
-            .map(|v| unsigned(v, name))
-            .transpose()
+    let rows = |(name, array): (&str, &Int64Array), row: usize| -> Result<Option<u64>> {
+        get_i64(array, row).map(|v| unsigned(v, name)).transpose()
     };
     (0..batch.num_rows())
         .filter(|&row| keep(row))
@@ -344,41 +511,29 @@ pub(crate) fn manifest_files(
             });
             Ok(ManifestFile {
                 manifest_path: manifest_path.value(row).to_string(),
-                manifest_length: required(
-                    opt_i64(batch_column(batch, "manifest_length")?, row),
-                    "manifest_length",
-                )?,
-                partition_spec_id: required(
-                    opt_i32(batch_column(batch, "partition_spec_id")?, row),
-                    "partition_spec_id",
-                )?,
+                manifest_length: required(get_i64(manifest_length, row), "manifest_length")?,
+                partition_spec_id: required(get_i32(partition_spec_id, row), "partition_spec_id")?,
                 content: ManifestContentType::try_from(required(
-                    opt_i32(batch_column(batch, "content")?, row),
+                    get_i32(content, row),
                     "content",
                 )?)?,
-                sequence_number: required(
-                    opt_i64(batch_column(batch, "sequence_number")?, row),
-                    "sequence_number",
-                )?,
+                sequence_number: required(get_i64(sequence_number, row), "sequence_number")?,
                 min_sequence_number: required(
-                    opt_i64(batch_column(batch, "min_sequence_number")?, row),
+                    get_i64(min_sequence_number, row),
                     "min_sequence_number",
                 )?,
-                added_snapshot_id: required(
-                    opt_i64(batch_column(batch, "added_snapshot_id")?, row),
-                    "added_snapshot_id",
-                )?,
-                added_files_count: count("added_files_count", row)?,
-                existing_files_count: count("existing_files_count", row)?,
-                deleted_files_count: count("deleted_files_count", row)?,
-                added_rows_count: rows("added_rows_count", row)?,
-                existing_rows_count: rows("existing_rows_count", row)?,
-                deleted_rows_count: rows("deleted_rows_count", row)?,
+                added_snapshot_id: required(get_i64(added_snapshot_id, row), "added_snapshot_id")?,
+                added_files_count: count(file_counts[0], row)?,
+                existing_files_count: count(file_counts[1], row)?,
+                deleted_files_count: count(file_counts[2], row)?,
+                added_rows_count: rows(row_counts[0], row)?,
+                existing_rows_count: rows(row_counts[1], row)?,
+                deleted_rows_count: rows(row_counts[2], row)?,
                 partitions: summaries,
                 key_metadata: key_metadata
                     .is_valid(row)
                     .then(|| key_metadata.value(row).to_vec()),
-                first_row_id: opt_i64(batch_column(batch, "first_row_id")?, row)
+                first_row_id: get_i64(first_row_id, row)
                     .map(|v| unsigned(v, "first_row_id"))
                     .transpose()?,
             })

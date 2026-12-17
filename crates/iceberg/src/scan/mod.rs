@@ -394,6 +394,12 @@ impl<'a> TableScanBuilder<'a> {
         )?;
         let snapshot_bound_predicate =
             bind_scan_predicate(&schema, self.filter.as_ref(), self.case_sensitive)?;
+        let current_partition_types = self
+            .table
+            .metadata()
+            .partition_specs_iter()
+            .map(|spec| Ok((spec.spec_id(), spec.partition_type(&schema)?)))
+            .collect::<Result<HashMap<_, _>>>()?;
         let mut stats_field_ids = HashSet::new();
         if let Some(predicate) = &snapshot_bound_predicate {
             let mut collector = CollectFieldIdVisitor {
@@ -442,6 +448,7 @@ impl<'a> TableScanBuilder<'a> {
             column_stats_columns,
             arrow_manifests: self.arrow_manifests,
             stats_field_ids: Arc::new(stats_field_ids),
+            current_partition_types: Arc::new(current_partition_types),
         };
 
         Ok(TableScan {
@@ -3908,6 +3915,44 @@ mod tests {
         }
     }
 
+    /// A second plan of the same snapshot reads nothing: both readers cache
+    /// the manifest list and manifests.
+    #[tokio::test]
+    async fn test_warm_plan_reads_no_manifests() {
+        for arrow in [false, true] {
+            let mut fixture = TableTestFixture::new();
+            fixture.setup_manifest_files().await;
+            let plan = || async {
+                fixture
+                    .table
+                    .scan()
+                    .with_arrow_manifests(arrow)
+                    .build()
+                    .unwrap()
+                    .plan_files()
+                    .await
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+                    .len()
+            };
+            let cold = plan().await;
+            let snapshot = fixture.table.metadata().current_snapshot().unwrap();
+            let list = fixture
+                .table
+                .manifest_list_reader(snapshot)
+                .load()
+                .await
+                .unwrap();
+            for manifest_file in list.entries() {
+                fs::remove_file(&manifest_file.manifest_path).unwrap();
+            }
+            fs::remove_file(snapshot.manifest_list()).unwrap();
+            assert_eq!(plan().await, cold, "arrow: {arrow}");
+        }
+    }
+
     #[tokio::test]
     async fn test_manifest_list_batches_match_structs() {
         let mut fixture = TableTestFixture::new();
@@ -3916,14 +3961,8 @@ mod tests {
         let list_reader = fixture.table.manifest_list_reader(snapshot);
         let list = list_reader.load().await.unwrap();
 
-        let batches: Vec<_> = list_reader
-            .load_batches()
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
-        let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+        let cached = list_reader.load_batches().await.unwrap();
+        let rows: usize = cached.batches.iter().map(|batch| batch.num_rows()).sum();
         assert_eq!(rows, list.entries().len());
     }
 

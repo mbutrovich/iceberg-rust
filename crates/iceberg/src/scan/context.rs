@@ -16,22 +16,21 @@
 // under the License.
 
 use std::collections::{HashMap, HashSet};
-use std::pin::pin;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use arrow_array::{Array, BooleanArray, Int32Array, RecordBatch};
 use arrow_select::filter::filter_record_batch;
-use bytes::Bytes;
 use futures::channel::mpsc::Sender;
-use futures::{SinkExt, StreamExt, TryFutureExt};
+use futures::{SinkExt, TryFutureExt};
 
+use crate::arrow::ManifestFilter;
 use crate::arrow::manifest_convert::{ManifestEntryColumns, StatsFields, manifest_files};
-use crate::arrow::{ManifestFilter, read_manifest_entries};
 use crate::delete_file_index::DeleteFileIndex;
 use crate::expr::visitors::inclusive_metrics_evaluator::InclusiveMetricsEvaluator;
 use crate::expr::{Bind, BoundPredicate, Predicate};
+use crate::io::object_cache::CachedBatches;
 use crate::scan::{
     BoundPredicates, ColumnStatsColumns, ExpressionEvaluatorCache, FileScanTask,
     FileScanTaskColumnStats, ManifestEvaluatorCache, PartitionFilterCache,
@@ -67,6 +66,8 @@ pub(crate) struct ManifestFileContext {
     arrow_manifests: bool,
     /// The fields whose statistics the Arrow reader decodes, or `None` for all.
     stats_field_ids: Option<Arc<HashSet<i32>>>,
+    /// The partition type of each spec under the snapshot schema.
+    current_partition_types: Arc<HashMap<i32, StructType>>,
 }
 
 /// Wraps a [`ManifestEntryRef`] alongside the objects that are needed
@@ -133,34 +134,27 @@ impl ManifestFileContext {
             column_stats_columns,
             arrow_manifests,
             stats_field_ids,
+            current_partition_types,
         } = self;
 
         let manifest = if arrow_manifests {
-            // Decoding, conversion, and filtering run in one cpu task, so a
-            // manifest costs one hop instead of one per batch.
-            let bytes = manifest_reader.read_bytes(&manifest_file).await?;
             let file = manifest_file.clone();
-            let schema = snapshot_schema.clone();
-            let spec = partition_spec.clone();
+            let types = current_partition_types.clone();
             let predicates = bound_predicates.clone();
             let cache = expression_evaluator_cache.clone();
             let entries = manifest_reader
-                .runtime()
-                .cpu()
-                .spawn(async move {
+                .with_batches(&manifest_file, move |batches| {
                     select_entries(
-                        bytes,
+                        batches,
                         &file,
-                        &schema,
-                        spec.as_ref(),
+                        types.get(&file.partition_spec_id),
                         predicates.as_deref(),
                         &cache,
                         stats_field_ids.as_deref(),
                     )
-                    .map_err(|err| err.with_context("manifest", &file.manifest_path))
                 })
                 .await
-                .map_err(|err| err.with_context("manifest", &manifest_file.manifest_path))??;
+                .map_err(|err| err.with_context("manifest", &manifest_file.manifest_path))?;
             for manifest_entry in entries {
                 let sort_order_id = manifest_entry.data_file().sort_order_id();
                 let sort_order = sort_order_id
@@ -286,27 +280,27 @@ fn has_live_files(batch: &RecordBatch) -> BooleanArray {
 /// can match the scan's filters. Only the entries that survive become structs,
 /// and only the bounds of `stats_field_ids` are decoded for data files.
 fn select_entries(
-    bytes: Bytes,
+    batches: &CachedBatches,
     manifest_file: &ManifestFile,
-    snapshot_schema: &SchemaRef,
-    partition_spec: Option<&PartitionSpecRef>,
+    current_partition_type: Option<&StructType>,
     bound_predicates: Option<&BoundPredicates>,
     expression_evaluator_cache: &ExpressionEvaluatorCache,
     stats_field_ids: Option<&HashSet<i32>>,
 ) -> Result<Vec<ManifestEntryRef>> {
-    let reader = read_manifest_entries(bytes, manifest_file)?;
-    let metadata = reader.metadata().clone();
+    let metadata = batches
+        .metadata
+        .as_ref()
+        .ok_or_else(|| Error::new(ErrorKind::Unexpected, "manifest batches without metadata"))?;
+    let layout = batches
+        .entry_layout
+        .as_ref()
+        .ok_or_else(|| Error::new(ErrorKind::Unexpected, "manifest batches without a layout"))?;
     let written_schema = metadata.schema();
-    let file_partition_type = metadata.partition_spec().partition_type(written_schema)?;
     // As in the serde path, widen partition values written before a type promotion.
-    let promotion_target = match partition_spec {
-        Some(spec) => {
-            let current = spec.partition_type(snapshot_schema)?;
-            let written = spec.partition_type(written_schema)?;
-            partition_types_differ(&current, &written).then_some((current, written))
-        }
-        None => None,
-    };
+    let written = layout.partition_type();
+    let promotion_target = current_partition_type
+        .filter(|current| partition_types_differ(current, written))
+        .map(|current| (current, written));
     let is_data = manifest_file.content == ManifestContentType::Data;
     // Delete files keep every statistic: the delete file index reads the
     // `file_path` bounds of position deletes, which no filter references.
@@ -324,9 +318,8 @@ fn select_entries(
         .transpose()?;
 
     let mut selected = Vec::new();
-    for batch in reader {
-        let batch = batch?;
-        let columns = ManifestEntryColumns::try_new(&batch, &file_partition_type)?;
+    for batch in &batches.batches {
+        let columns = ManifestEntryColumns::try_new(batch, layout)?;
         for row in 0..batch.num_rows() {
             if !columns.is_alive(row) {
                 continue;
@@ -467,6 +460,8 @@ pub(crate) struct PlanContext {
     /// The fields whose statistics planning reads: those the filter
     /// references and those each task retains.
     pub stats_field_ids: Arc<HashSet<i32>>,
+    /// The partition type of each spec under the snapshot schema.
+    pub current_partition_types: Arc<HashMap<i32, StructType>>,
 }
 
 impl PlanContext {
@@ -477,7 +472,7 @@ impl PlanContext {
     /// Reads the manifest list with the Arrow reader and returns the manifests
     /// whose partition summaries can match the scan's filter.
     pub(crate) async fn arrow_manifest_files(&self) -> Result<Vec<ManifestFile>> {
-        let mut batches = pin!(self.manifest_list_reader.load_batches().await?);
+        let cached = self.manifest_list_reader.load_batches().await?;
         let filter = self
             .predicate
             .as_ref()
@@ -496,16 +491,22 @@ impl PlanContext {
             })
             .transpose()?;
         let mut selected = Vec::new();
-        while let Some(batch) = batches.next().await {
+        for batch in &cached.batches {
             // Manifests without live files are skipped before their partition
             // summaries are read, as the serde path skips them.
-            let batch = batch?;
-            let batch = filter_record_batch(&batch, &has_live_files(&batch))?;
+            let live = has_live_files(batch);
+            let filtered;
+            let batch = if live.true_count() == batch.num_rows() {
+                batch
+            } else {
+                filtered = filter_record_batch(batch, &live)?;
+                &filtered
+            };
             let mask = filter
                 .as_ref()
-                .map(|filter| filter.manifest_list_mask(&batch))
+                .map(|filter| filter.manifest_list_mask(batch))
                 .transpose()?;
-            selected.extend(manifest_files(&batch, |row| {
+            selected.extend(manifest_files(batch, |row| {
                 mask.as_ref()
                     .is_none_or(|mask| mask.is_valid(row) && mask.value(row))
             })?);
@@ -654,6 +655,7 @@ impl PlanContext {
             column_stats_columns: self.column_stats_columns.clone(),
             arrow_manifests: self.arrow_manifests,
             stats_field_ids,
+            current_partition_types: self.current_partition_types.clone(),
         }
     }
 }

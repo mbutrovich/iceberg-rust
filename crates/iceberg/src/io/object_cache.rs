@@ -20,7 +20,10 @@ use std::future::Future;
 use std::mem::size_of_val;
 use std::sync::{Arc, OnceLock};
 
-use crate::spec::{Manifest, ManifestFile, ManifestList};
+use arrow_array::RecordBatch;
+
+use crate::arrow::manifest_convert::ManifestEntryLayout;
+use crate::spec::{Manifest, ManifestFile, ManifestList, ManifestMetadata};
 use crate::{Error, ErrorKind, Result};
 
 const DEFAULT_CACHE_SIZE_BYTES: u64 = 32 * 1024 * 1024; // 32MB
@@ -29,6 +32,27 @@ const DEFAULT_CACHE_SIZE_BYTES: u64 = 32 * 1024 * 1024; // 32MB
 pub(crate) enum CachedItem {
     ManifestList(Arc<ManifestList>),
     Manifest(Arc<Manifest>),
+    Batches(Arc<CachedBatches>),
+}
+
+/// The decoded Arrow batches of a manifest or manifest list.
+#[derive(Debug)]
+pub(crate) struct CachedBatches {
+    /// The manifest's header metadata. `None` for a manifest list.
+    pub(crate) metadata: Option<ManifestMetadata>,
+    /// Where the columns of a manifest's batches sit. `None` for a manifest
+    /// list.
+    pub(crate) entry_layout: Option<ManifestEntryLayout>,
+    pub(crate) batches: Vec<RecordBatch>,
+}
+
+impl CachedBatches {
+    fn memory_size(&self) -> usize {
+        self.batches
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum()
+    }
 }
 
 #[derive(Clone, Debug, Hash, Eq, PartialEq)]
@@ -47,6 +71,10 @@ pub(crate) enum CachedObjectKey {
     // list. A key missing any of these would serve one reference's inherited
     // values for another.
     Manifest(ManifestKey),
+    /// Arrow batches of a manifest list, keyed as [`Self::ManifestList`].
+    ManifestListBatches(String),
+    /// Arrow batches of a manifest, keyed as [`Self::Manifest`].
+    ManifestBatches(ManifestKey),
 }
 
 /// Identifies a parsed manifest: its path plus every manifest-list value the
@@ -132,10 +160,15 @@ impl ObjectCache {
         }
         Some(self.cache.get_or_init(|| {
             moka::future::Cache::builder()
-                .weigher(|_, val: &CachedItem| match val {
-                    CachedItem::ManifestList(item) => size_of_val(item.as_ref()),
-                    CachedItem::Manifest(item) => size_of_val(item.as_ref()),
-                } as u32)
+                .weigher(|_, val: &CachedItem| {
+                    match val {
+                        CachedItem::ManifestList(item) => size_of_val(item.as_ref()),
+                        CachedItem::Manifest(item) => size_of_val(item.as_ref()),
+                        CachedItem::Batches(item) => item.memory_size(),
+                    }
+                    .try_into()
+                    .unwrap_or(u32::MAX)
+                })
                 .max_capacity(self.cache_size_bytes)
                 .build()
         }))
@@ -175,6 +208,73 @@ impl ObjectCache {
             _ => Err(Error::new(
                 ErrorKind::Unexpected,
                 format!("cached object for key '{key:?}' is not a Manifest"),
+            )),
+        }
+    }
+
+    /// Returns the cached Arrow batches of `manifest_file`, if the cache holds
+    /// them.
+    pub(crate) async fn get_manifest_batches(
+        &self,
+        manifest_file: &ManifestFile,
+    ) -> Option<Arc<CachedBatches>> {
+        let key = CachedObjectKey::ManifestBatches(ManifestKey::new(manifest_file));
+        match self.cache()?.get(&key).await? {
+            CachedItem::Batches(batches) => Some(batches),
+            _ => None,
+        }
+    }
+
+    /// Caches the Arrow batches of `manifest_file`.
+    pub(crate) async fn insert_manifest_batches(
+        &self,
+        manifest_file: &ManifestFile,
+        batches: Arc<CachedBatches>,
+    ) {
+        if let Some(cache) = self.cache() {
+            let key = CachedObjectKey::ManifestBatches(ManifestKey::new(manifest_file));
+            cache.insert(key, CachedItem::Batches(batches)).await;
+        }
+    }
+
+    /// Returns the cached Arrow batches of the manifest list at `location`, or
+    /// awaits `load` and caches its result if not present.
+    pub(crate) async fn get_or_load_manifest_list_batches(
+        &self,
+        location: &str,
+        load: impl Future<Output = Result<CachedBatches>>,
+    ) -> Result<Arc<CachedBatches>> {
+        self.get_or_load_batches(
+            CachedObjectKey::ManifestListBatches(location.to_string()),
+            load,
+        )
+        .await
+    }
+
+    async fn get_or_load_batches(
+        &self,
+        key: CachedObjectKey,
+        load: impl Future<Output = Result<CachedBatches>>,
+    ) -> Result<Arc<CachedBatches>> {
+        let Some(cache) = self.cache() else {
+            return load.await.map(Arc::new);
+        };
+        let entry = cache
+            .entry_by_ref(&key)
+            .or_try_insert_with(async {
+                load.await
+                    .map(|batches| CachedItem::Batches(Arc::new(batches)))
+            })
+            .await
+            .map_err(|err| {
+                Error::new(err.kind(), format!("Failed to load {key:?}")).with_source(err)
+            })?
+            .into_value();
+        match entry {
+            CachedItem::Batches(batches) => Ok(batches),
+            _ => Err(Error::new(
+                ErrorKind::Unexpected,
+                format!("cached object for key '{key:?}' is not Arrow batches"),
             )),
         }
     }

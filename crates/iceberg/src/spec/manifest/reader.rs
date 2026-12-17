@@ -18,10 +18,12 @@
 use std::sync::Arc;
 
 use super::Manifest;
+use crate::arrow::manifest_convert::ManifestEntryLayout;
+use crate::arrow::read_manifest_entries;
 use crate::encryption::{EncryptedInputFile, StandardKeyMetadata};
 use crate::error::{Result, invalid_data};
 use crate::io::FileIO;
-use crate::io::object_cache::ObjectCache;
+use crate::io::object_cache::{CachedBatches, ObjectCache};
 use crate::runtime::Runtime;
 use crate::spec::{ManifestContentType, ManifestEntry, ManifestFile};
 
@@ -62,9 +64,36 @@ impl ManifestReader {
             .await
     }
 
+    /// Runs `f` on the cpu runtime with the manifest's entries as Arrow
+    /// batches, with inherited values filled in. Batches the cache doesn't hold
+    /// are decoded in the same cpu task as `f`, which then caches them, so a
+    /// manifest costs one hop whether or not it is cached, and batches the
+    /// cache doesn't keep are freed off the caller's task.
+    pub(crate) async fn with_batches<T: Send + 'static>(
+        &self,
+        manifest_file: &ManifestFile,
+        f: impl FnOnce(&CachedBatches) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        if let Some(batches) = self.object_cache.get_manifest_batches(manifest_file).await {
+            return self.runtime.cpu().spawn(async move { f(&batches) }).await?;
+        }
+        let bytes = self.read_bytes(manifest_file).await?;
+        let file = manifest_file.clone();
+        let object_cache = self.object_cache.clone();
+        self.runtime
+            .cpu()
+            .spawn(async move {
+                let batches = Arc::new(decode_batches(bytes, &file)?);
+                let result = f(&batches)?;
+                object_cache.insert_manifest_batches(&file, batches).await;
+                Ok(result)
+            })
+            .await?
+    }
+
     /// Returns the manifest's bytes, decrypted when the manifest file has key
     /// metadata.
-    pub(crate) async fn read_bytes(&self, manifest_file: &ManifestFile) -> Result<bytes::Bytes> {
+    async fn read_bytes(&self, manifest_file: &ManifestFile) -> Result<bytes::Bytes> {
         let input_file = self.file_io.new_input(&manifest_file.manifest_path)?;
         let key_metadata = manifest_file
             .key_metadata
@@ -80,11 +109,6 @@ impl ManifestReader {
             None => input_file.read().await?,
         };
         Ok(bytes)
-    }
-
-    /// The runtime that manifests are decoded on.
-    pub(crate) fn runtime(&self) -> &Runtime {
-        &self.runtime
     }
 
     async fn read_uncached(&self, manifest_file: &ManifestFile) -> Result<Manifest> {
@@ -170,6 +194,22 @@ impl ManifestReader {
 
         Ok(())
     }
+}
+
+/// Decodes a manifest's entries into Arrow batches, with the layout that
+/// converts their rows.
+fn decode_batches(bytes: bytes::Bytes, manifest_file: &ManifestFile) -> Result<CachedBatches> {
+    let reader = read_manifest_entries(bytes, manifest_file)?;
+    let metadata = reader.metadata().clone();
+    let partition_type = metadata
+        .partition_spec()
+        .partition_type(metadata.schema())?;
+    let entry_layout = ManifestEntryLayout::try_new(&reader.schema(), partition_type)?;
+    Ok(CachedBatches {
+        metadata: Some(metadata),
+        entry_layout: Some(entry_layout),
+        batches: reader.collect::<Result<_>>()?,
+    })
 }
 
 #[cfg(test)]

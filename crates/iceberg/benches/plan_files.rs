@@ -1,4 +1,4 @@
-//! Cold `plan_files` with the serde and Arrow manifest readers.
+//! `plan_files` with the serde and Arrow manifest readers, cold and with a warm cache.
 
 use std::collections::HashMap;
 
@@ -125,15 +125,9 @@ async fn table(warehouse: &str, commits: usize, files: usize) -> Table {
     table
 }
 
+/// Plans a scan of `table` and returns the number of tasks.
 async fn plan(table: &Table, filter: Option<Predicate>, arrow: bool) -> usize {
-    // A table without a cache reads every manifest list and manifest each time.
-    let cold = table
-        .clone()
-        .into_builder()
-        .disable_cache()
-        .build()
-        .unwrap();
-    let mut scan = cold.scan().with_arrow_manifests(arrow);
+    let mut scan = table.scan().with_arrow_manifests(arrow);
     if let Some(filter) = filter {
         scan = scan.with_filter(filter);
     }
@@ -147,6 +141,50 @@ async fn plan(table: &Table, filter: Option<Predicate>, arrow: bool) -> usize {
         .await
         .unwrap();
     tasks.len()
+}
+
+/// A copy of `table` with its own cache of `cache_size_bytes`, where 0
+/// disables caching.
+fn with_cache(table: &Table, cache_size_bytes: u64) -> Table {
+    let builder = table.clone().into_builder();
+    match cache_size_bytes {
+        0 => builder.disable_cache(),
+        size => builder.cache_size_bytes(size),
+    }
+    .build()
+    .unwrap()
+}
+
+/// Prints the Arrow memory of every manifest's decoded batches, which is what
+/// the Arrow path caches.
+async fn report_batch_memory(shape: &str, table: &Table) {
+    let snapshot = table.metadata().current_snapshot().unwrap();
+    let list = table.manifest_list_reader(snapshot).load().await.unwrap();
+    let (mut file_bytes, mut batch_bytes, mut compact_bytes) = (0, 0, 0);
+    for manifest_file in list.entries() {
+        let bytes = table
+            .file_io()
+            .new_input(&manifest_file.manifest_path)
+            .unwrap()
+            .read()
+            .await
+            .unwrap();
+        file_bytes += bytes.len();
+        for batch in iceberg::arrow::read_manifest_entries(&bytes, manifest_file).unwrap() {
+            let batch = batch.unwrap();
+            batch_bytes += batch.get_array_memory_size();
+            let indices = arrow_array::UInt32Array::from_iter_values(0..batch.num_rows() as u32);
+            compact_bytes += arrow_select::take::take_record_batch(&batch, &indices)
+                .unwrap()
+                .get_array_memory_size();
+        }
+    }
+    let manifests = list.entries().len();
+    eprintln!(
+        "{shape}: {manifests} manifests, {file_bytes} file bytes, {batch_bytes} batch bytes, {} batch bytes per manifest, {} compacted",
+        batch_bytes / manifests,
+        compact_bytes / manifests
+    );
 }
 
 fn filters() -> [(&'static str, Option<Predicate>); 3] {
@@ -164,6 +202,7 @@ fn filters() -> [(&'static str, Option<Predicate>); 3] {
 }
 
 fn bench(c: &mut Criterion) {
+    const MIB: u64 = 1 << 20;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -176,17 +215,31 @@ fn bench(c: &mut Criterion) {
     for (shape, commits, files) in [("1000x1", 1_000, 1), ("10x1000", 10, 1_000)] {
         let warehouse = format!("{}/{shape}", dir.path().display());
         let table = rt.block_on(table(&warehouse, commits, files));
+        rt.block_on(report_batch_memory(shape, &table));
         for (name, filter) in filters() {
-            let serde = rt.block_on(plan(&table, filter.clone(), false));
-            let arrow = rt.block_on(plan(&table, filter.clone(), true));
-            assert_eq!(serde, arrow, "{shape} {name}");
-            eprintln!("{shape} {name}: {serde} tasks");
-            for (reader, use_arrow) in [("serde", false), ("arrow", true)] {
+            // Cold plans read every file. Warm plans reuse a table whose cache
+            // an earlier plan filled: the default 32 MiB, or 1 GiB so every
+            // manifest stays cached.
+            let cases = [
+                ("serde_cold", false, 0),
+                ("arrow_cold", true, 0),
+                ("serde_warm_32mib", false, 32 * MIB),
+                ("arrow_warm_32mib", true, 32 * MIB),
+                ("arrow_warm_1gib", true, 1024 * MIB),
+            ];
+            let mut tasks = Vec::new();
+            for (reader, arrow, cache) in cases {
+                let table = with_cache(&table, cache);
+                tasks.push(rt.block_on(plan(&table, filter.clone(), arrow)));
                 group.bench_function(BenchmarkId::new(format!("{shape}/{name}"), reader), |b| {
-                    b.to_async(&rt)
-                        .iter(|| plan(&table, filter.clone(), use_arrow))
+                    b.to_async(&rt).iter(|| plan(&table, filter.clone(), arrow))
                 });
             }
+            assert!(
+                tasks.iter().all(|&n| n == tasks[0]),
+                "{shape} {name}: {tasks:?}"
+            );
+            eprintln!("{shape} {name}: {} tasks", tasks[0]);
         }
     }
     group.finish();

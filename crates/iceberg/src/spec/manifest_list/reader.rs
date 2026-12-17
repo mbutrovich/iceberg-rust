@@ -17,16 +17,12 @@
 
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
-use futures::Stream;
-use futures::stream::iter;
-
 use super::ManifestList;
 use crate::arrow::read_manifest_list;
 use crate::encryption::{EncryptedInputFile, EncryptionManager};
 use crate::error::Result;
 use crate::io::FileIO;
-use crate::io::object_cache::ObjectCache;
+use crate::io::object_cache::{CachedBatches, ObjectCache};
 use crate::spec::{SnapshotRef, TableMetadataRef};
 use crate::{Error, ErrorKind};
 
@@ -76,12 +72,19 @@ impl ManifestListReader {
         )
     }
 
-    /// Returns the manifest list as Arrow batches. The batches are decoded on
-    /// the polling task and are not cached.
-    pub(crate) async fn load_batches(
-        &self,
-    ) -> Result<impl Stream<Item = Result<RecordBatch>> + use<>> {
-        Ok(iter(read_manifest_list(self.read_bytes().await?)?))
+    /// Returns the manifest list as Arrow batches, decoding them only if the
+    /// reader's cache does not already hold them.
+    pub(crate) async fn load_batches(&self) -> Result<Arc<CachedBatches>> {
+        self.object_cache
+            .get_or_load_manifest_list_batches(self.snapshot.manifest_list(), async {
+                Ok(CachedBatches {
+                    metadata: None,
+                    entry_layout: None,
+                    batches: read_manifest_list(self.read_bytes().await?)?
+                        .collect::<Result<_>>()?,
+                })
+            })
+            .await
     }
 
     /// Returns the manifest list's bytes, decrypted when the snapshot has an
