@@ -62,7 +62,9 @@ impl ManifestReader {
             .await
     }
 
-    async fn read_uncached(&self, manifest_file: &ManifestFile) -> Result<Manifest> {
+    /// Returns the manifest's bytes, decrypted when the manifest file has key
+    /// metadata.
+    pub(crate) async fn read_bytes(&self, manifest_file: &ManifestFile) -> Result<bytes::Bytes> {
         let input_file = self.file_io.new_input(&manifest_file.manifest_path)?;
         let key_metadata = manifest_file
             .key_metadata
@@ -77,6 +79,16 @@ impl ManifestReader {
             }
             None => input_file.read().await?,
         };
+        Ok(bytes)
+    }
+
+    /// The runtime that manifests are decoded on.
+    pub(crate) fn runtime(&self) -> &Runtime {
+        &self.runtime
+    }
+
+    async fn read_uncached(&self, manifest_file: &ManifestFile) -> Result<Manifest> {
+        let bytes = self.read_bytes(manifest_file).await?;
 
         let location = manifest_file.manifest_path.clone();
         let (metadata, mut entries) = self

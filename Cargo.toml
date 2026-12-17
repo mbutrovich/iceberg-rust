@@ -150,3 +150,23 @@ url = "2.5.9"
 uuid = { version = "1.18", features = ["v7"] }
 zeroize = "1.7"
 zstd = { version = "0.13.3", default-features = false }
+
+[patch.crates-io]
+arrow = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }
+arrow-arith = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }
+arrow-array = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }
+arrow-avro = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }
+arrow-buffer = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }
+arrow-cast = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }
+arrow-cmp = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }
+arrow-csv = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }
+arrow-data = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }
+arrow-ipc = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }
+arrow-json = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }
+arrow-ord = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }
+arrow-pyarrow = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }
+arrow-row = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }
+arrow-schema = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }
+arrow-select = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }
+arrow-string = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }
+parquet = { git = "https://github.com/mbutrovich/arrow-rs", branch = "avro-read-poc" }

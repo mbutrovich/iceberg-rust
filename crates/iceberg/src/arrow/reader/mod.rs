@@ -44,7 +44,8 @@ mod row_filter;
 mod row_lineage;
 pub use file_reader::ArrowFileReader;
 pub use options::{ArrowReaderOptions, ParquetReadOptions};
-use predicate_visitor::{CollectFieldIdVisitor, PredicateConverter};
+pub(crate) use predicate_visitor::CollectFieldIdVisitor;
+use predicate_visitor::PredicateConverter;
 use projection::{
     add_fallback_field_ids_to_arrow_schema, apply_name_mapping_to_arrow_schema,
     coerce_list_layouts, find_leaf_by_field_id,

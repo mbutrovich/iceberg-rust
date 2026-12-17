@@ -15,13 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::pin::pin;
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int32Type;
+use arrow_array::{Array, BooleanArray, Int32Array, RecordBatch};
+use arrow_select::filter::filter_record_batch;
+use bytes::Bytes;
 use futures::channel::mpsc::Sender;
-use futures::{SinkExt, TryFutureExt};
+use futures::{SinkExt, StreamExt, TryFutureExt};
 
+use crate::arrow::manifest_convert::{ManifestEntryColumns, StatsFields, manifest_files};
+use crate::arrow::{ManifestFilter, read_manifest_entries};
 use crate::delete_file_index::DeleteFileIndex;
+use crate::expr::visitors::inclusive_metrics_evaluator::InclusiveMetricsEvaluator;
 use crate::expr::{Bind, BoundPredicate, Predicate};
 use crate::scan::{
     BoundPredicates, ColumnStatsColumns, ExpressionEvaluatorCache, FileScanTask,
@@ -54,6 +63,10 @@ pub(crate) struct ManifestFileContext {
     unified_partition_type: Option<Arc<StructType>>,
     sort_orders: Arc<HashMap<i64, SortOrderRef>>,
     column_stats_columns: Option<ColumnStatsColumns>,
+    /// Whether to read the manifest with the Arrow reader.
+    arrow_manifests: bool,
+    /// The fields whose statistics the Arrow reader decodes, or `None` for all.
+    stats_field_ids: Option<Arc<HashSet<i32>>>,
 }
 
 /// Wraps a [`ManifestEntryRef`] alongside the objects that are needed
@@ -74,6 +87,8 @@ pub(crate) struct ManifestEntryContext {
     pub sort_order_id: Option<i32>,
     pub sort_order: Option<SortOrderRef>,
     pub column_stats_columns: Option<ColumnStatsColumns>,
+    /// Whether the partition and metrics filters already accepted the entry.
+    pub prefiltered: bool,
 }
 
 /// Returns whether any `int` or `float` field of `written` is widened in `current`, to
@@ -116,9 +131,67 @@ impl ManifestFileContext {
             unified_partition_type,
             sort_orders,
             column_stats_columns,
+            arrow_manifests,
+            stats_field_ids,
         } = self;
 
-        let manifest = manifest_reader.read(&manifest_file).await?;
+        let manifest = if arrow_manifests {
+            // Decoding, conversion, and filtering run in one cpu task, so a
+            // manifest costs one hop instead of one per batch.
+            let bytes = manifest_reader.read_bytes(&manifest_file).await?;
+            let file = manifest_file.clone();
+            let schema = snapshot_schema.clone();
+            let spec = partition_spec.clone();
+            let predicates = bound_predicates.clone();
+            let cache = expression_evaluator_cache.clone();
+            let entries = manifest_reader
+                .runtime()
+                .cpu()
+                .spawn(async move {
+                    select_entries(
+                        bytes,
+                        &file,
+                        &schema,
+                        spec.as_ref(),
+                        predicates.as_deref(),
+                        &cache,
+                        stats_field_ids.as_deref(),
+                    )
+                    .map_err(|err| err.with_context("manifest", &file.manifest_path))
+                })
+                .await
+                .map_err(|err| err.with_context("manifest", &manifest_file.manifest_path))??;
+            for manifest_entry in entries {
+                let sort_order_id = manifest_entry.data_file().sort_order_id();
+                let sort_order = sort_order_id
+                    .and_then(|id| sort_orders.get(&(id as i64)))
+                    .filter(|order| !order.is_unsorted())
+                    .cloned();
+                sender
+                    .send(ManifestEntryContext {
+                        manifest_entry,
+                        expression_evaluator_cache: expression_evaluator_cache.clone(),
+                        field_ids: field_ids.clone(),
+                        partition_spec_id: manifest_file.partition_spec_id,
+                        bound_predicates: bound_predicates.clone(),
+                        snapshot_schema: snapshot_schema.clone(),
+                        delete_file_index: delete_file_index.clone(),
+                        name_mapping: name_mapping.clone(),
+                        case_sensitive,
+                        partition_spec: partition_spec.clone(),
+                        unified_partition_type: unified_partition_type.clone(),
+                        sort_order_id,
+                        sort_order,
+                        column_stats_columns: column_stats_columns.clone(),
+                        prefiltered: true,
+                    })
+                    .map_err(|_| Error::new(ErrorKind::Unexpected, "mpsc channel SendError"))
+                    .await?;
+            }
+            return Ok(());
+        } else {
+            manifest_reader.read(&manifest_file).await?
+        };
 
         // A manifest written under an older schema stores partition values in that
         // schema's (narrower) types. When the current partition type widens the one the
@@ -177,6 +250,7 @@ impl ManifestFileContext {
                 sort_order_id,
                 sort_order,
                 column_stats_columns: column_stats_columns.clone(),
+                prefiltered: false,
             };
 
             sender
@@ -187,6 +261,99 @@ impl ManifestFileContext {
 
         Ok(())
     }
+}
+
+/// Whether each manifest in a manifest list batch has added or existing files.
+/// A missing count counts as having files, as in [`ManifestFile::has_added_files`].
+fn has_live_files(batch: &RecordBatch) -> BooleanArray {
+    let has = |name: &str| -> Option<&Int32Array> {
+        batch
+            .column_by_name(name)
+            .and_then(|c| c.as_primitive_opt::<Int32Type>())
+    };
+    let (added, existing) = (has("added_files_count"), has("existing_files_count"));
+    (0..batch.num_rows())
+        .map(|row| {
+            let live = |counts: Option<&Int32Array>| {
+                counts.is_none_or(|c| c.is_null(row) || c.value(row) > 0)
+            };
+            Some(live(added) || live(existing))
+        })
+        .collect()
+}
+
+/// Reads a manifest with the Arrow reader and returns its live entries that
+/// can match the scan's filters. Only the entries that survive become structs,
+/// and only the bounds of `stats_field_ids` are decoded for data files.
+fn select_entries(
+    bytes: Bytes,
+    manifest_file: &ManifestFile,
+    snapshot_schema: &SchemaRef,
+    partition_spec: Option<&PartitionSpecRef>,
+    bound_predicates: Option<&BoundPredicates>,
+    expression_evaluator_cache: &ExpressionEvaluatorCache,
+    stats_field_ids: Option<&HashSet<i32>>,
+) -> Result<Vec<ManifestEntryRef>> {
+    let reader = read_manifest_entries(bytes, manifest_file)?;
+    let metadata = reader.metadata().clone();
+    let written_schema = metadata.schema();
+    let file_partition_type = metadata.partition_spec().partition_type(written_schema)?;
+    // As in the serde path, widen partition values written before a type promotion.
+    let promotion_target = match partition_spec {
+        Some(spec) => {
+            let current = spec.partition_type(snapshot_schema)?;
+            let written = spec.partition_type(written_schema)?;
+            partition_types_differ(&current, &written).then_some((current, written))
+        }
+        None => None,
+    };
+    let is_data = manifest_file.content == ManifestContentType::Data;
+    // Delete files keep every statistic: the delete file index reads the
+    // `file_path` bounds of position deletes, which no filter references.
+    let fields = match stats_field_ids {
+        Some(ids) if is_data => StatsFields::Only(ids),
+        _ => StatsFields::All,
+    };
+    let partition_evaluator = bound_predicates
+        .map(|predicates| {
+            expression_evaluator_cache.get(
+                manifest_file.partition_spec_id,
+                &predicates.partition_bound_predicate,
+            )
+        })
+        .transpose()?;
+
+    let mut selected = Vec::new();
+    for batch in reader {
+        let batch = batch?;
+        let columns = ManifestEntryColumns::try_new(&batch, &file_partition_type)?;
+        for row in 0..batch.num_rows() {
+            if !columns.is_alive(row) {
+                continue;
+            }
+            let mut entry =
+                columns.entry(row, written_schema, manifest_file.partition_spec_id, fields)?;
+            if let Some((current, written)) = &promotion_target {
+                entry.data_file.partition = entry.data_file.promoted_partition(current, written)?;
+            }
+            if let (Some(predicates), Some(evaluator)) = (bound_predicates, &partition_evaluator) {
+                if !evaluator.eval(&entry.data_file)? {
+                    continue;
+                }
+                if is_data
+                    && !InclusiveMetricsEvaluator::eval(
+                        &predicates.snapshot_bound_predicate,
+                        &entry.data_file,
+                        false,
+                    )?
+                {
+                    continue;
+                }
+            }
+            selected.push(Arc::new(entry));
+        }
+    }
+    Ok(selected)
 }
 
 impl ManifestEntryContext {
@@ -294,11 +461,56 @@ pub(crate) struct PlanContext {
 
     /// Field ids whose column statistics each [`FileScanTask`] retains, or `None` to retain none.
     pub column_stats_columns: Option<ColumnStatsColumns>,
+
+    /// Whether to plan with the Arrow manifest readers.
+    pub arrow_manifests: bool,
+    /// The fields whose statistics planning reads: those the filter
+    /// references and those each task retains.
+    pub stats_field_ids: Arc<HashSet<i32>>,
 }
 
 impl PlanContext {
     pub(crate) async fn get_manifest_list(&self) -> Result<Arc<ManifestList>> {
         self.manifest_list_reader.load().await
+    }
+
+    /// Reads the manifest list with the Arrow reader and returns the manifests
+    /// whose partition summaries can match the scan's filter.
+    pub(crate) async fn arrow_manifest_files(&self) -> Result<Vec<ManifestFile>> {
+        let mut batches = pin!(self.manifest_list_reader.load_batches().await?);
+        let filter = self
+            .predicate
+            .as_ref()
+            .map(|predicate| -> Result<ManifestFilter> {
+                ManifestFilter::builder()
+                    .schema(self.snapshot_schema.clone())
+                    .partition_specs(
+                        self.table_metadata
+                            .partition_specs_iter()
+                            .cloned()
+                            .collect(),
+                    )
+                    .filter(predicate.as_ref().clone())
+                    .case_sensitive(self.case_sensitive)
+                    .build()
+            })
+            .transpose()?;
+        let mut selected = Vec::new();
+        while let Some(batch) = batches.next().await {
+            // Manifests without live files are skipped before their partition
+            // summaries are read, as the serde path skips them.
+            let batch = batch?;
+            let batch = filter_record_batch(&batch, &has_live_files(&batch))?;
+            let mask = filter
+                .as_ref()
+                .map(|filter| filter.manifest_list_mask(&batch))
+                .transpose()?;
+            selected.extend(manifest_files(&batch, |row| {
+                mask.as_ref()
+                    .is_none_or(|mask| mask.is_valid(row) && mask.value(row))
+            })?);
+        }
+        Ok(selected)
     }
 
     /// Returns the partition filter for a manifest. See [`PartitionFilterCache::get`] for the
@@ -324,14 +536,19 @@ impl PlanContext {
         Ok(partition_filter)
     }
 
+    /// `pruned` says whether the manifest list's partition summaries were
+    /// already checked against the filter. `all_stats` keeps every field's
+    /// statistics, for callers that write the files back.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn build_manifest_file_contexts(
         &self,
-        manifest_list: Arc<ManifestList>,
+        mut manifest_files: Vec<&ManifestFile>,
+        pruned: bool,
+        all_stats: bool,
         tx_data: Sender<ManifestEntryContext>,
         delete_file_idx: DeleteFileIndex,
         delete_file_tx: Sender<ManifestEntryContext>,
     ) -> Result<Box<impl Iterator<Item = Result<ManifestFileContext>> + 'static>> {
-        let mut manifest_files = manifest_list.entries().iter().collect::<Vec<_>>();
         // Sort manifest files to process delete manifests first.
         // This avoids a deadlock where the producer blocks on sending data manifest entries
         // (because the data channel is full) while the delete manifest consumer is waiting
@@ -363,13 +580,14 @@ impl PlanContext {
 
                 // evaluate the ManifestFile against the partition filter. Skip
                 // if it cannot contain any matching rows
-                if !self
-                    .manifest_evaluator_cache
-                    .get(
-                        manifest_file.partition_spec_id,
-                        partition_bound_predicate.clone(),
-                    )
-                    .eval(manifest_file)?
+                if !pruned
+                    && !self
+                        .manifest_evaluator_cache
+                        .get(
+                            manifest_file.partition_spec_id,
+                            partition_bound_predicate.clone(),
+                        )
+                        .eval(manifest_file)?
                 {
                     continue;
                 }
@@ -387,6 +605,7 @@ impl PlanContext {
                 partition_bound_predicate,
                 tx,
                 delete_file_idx.clone(),
+                (!all_stats).then(|| self.stats_field_ids.clone()),
             );
 
             filtered_mfcs.push(Ok(mfc));
@@ -401,6 +620,7 @@ impl PlanContext {
         partition_filter: Option<Arc<BoundPredicate>>,
         sender: Sender<ManifestEntryContext>,
         delete_file_index: DeleteFileIndex,
+        stats_field_ids: Option<Arc<HashSet<i32>>>,
     ) -> ManifestFileContext {
         let bound_predicates =
             if let (Some(ref partition_bound_predicate), Some(snapshot_bound_predicate)) =
@@ -432,6 +652,8 @@ impl PlanContext {
             unified_partition_type: self.unified_partition_type.clone(),
             sort_orders: self.sort_orders.clone(),
             column_stats_columns: self.column_stats_columns.clone(),
+            arrow_manifests: self.arrow_manifests,
+            stats_field_ids,
         }
     }
 }

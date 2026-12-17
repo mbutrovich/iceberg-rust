@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use arrow_arith::boolean::{and, is_null};
 use arrow_array::builder::Int64Builder;
@@ -32,18 +32,20 @@ use arrow_array::{
 use arrow_avro::reader::{Reader, ReaderBuilder};
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_ord::cmp::eq;
-use arrow_schema::{ArrowError, DataType, Field, Fields, SchemaRef, TimeUnit};
+use arrow_schema::{
+    ArrowError, DataType, Field, Fields, Schema as ArrowSchema, SchemaRef, TimeUnit,
+};
 use arrow_select::zip::zip;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use serde_json::Value as JsonValue;
 
-use crate::arrow::schema_to_arrow_schema;
+use crate::arrow::type_to_arrow_type;
 use crate::error::invalid_data;
 use crate::spec::{
     DATA_FILE_CONTENT_FIELD_ID, FILE_SEQUENCE_NUMBER_FIELD_ID, FormatVersion,
     MANIFEST_CONTENT_FIELD_ID, MANIFEST_SEQUENCE_NUMBER_FIELD_ID, MIN_SEQUENCE_NUMBER_FIELD_ID,
-    ManifestContentType, ManifestFile, ManifestMetadata, ManifestStatus, SEQUENCE_NUMBER_FIELD_ID,
-    Schema, manifest_entry_fields, manifest_file_fields,
+    ManifestContentType, ManifestFile, ManifestMetadata, ManifestStatus, NestedFieldRef,
+    SEQUENCE_NUMBER_FIELD_ID, StructType, Type, manifest_entry_fields, manifest_file_fields,
 };
 use crate::{Error, Result};
 
@@ -125,6 +127,7 @@ pub fn read_manifest_entries<B: AsRef<[u8]>>(
 pub struct ManifestEntryBatchReader<B: AsRef<[u8]>> {
     inner: ProjectingReader<B>,
     inheritance: Inheritance,
+    metadata: ManifestMetadata,
 }
 
 /// The values that a manifest's entries inherit from the manifest list.
@@ -158,11 +161,9 @@ impl<B: AsRef<[u8]>> ManifestEntryBatchReader<B> {
         let partition_type = metadata
             .partition_spec()
             .partition_type(metadata.schema())?;
-        let schema = Arc::new(schema_to_arrow_schema(
-            &Schema::builder()
-                .with_fields(manifest_entry_fields(&partition_type))
-                .build()?,
-        )?);
+        let schema = Arc::new(fields_to_arrow_schema(manifest_entry_fields(
+            &partition_type,
+        ))?);
 
         // v1 manifests have no content or sequence number columns, which v2+
         // readers read as 0. A v2+ manifest may lack file_sequence_number (Java
@@ -191,12 +192,18 @@ impl<B: AsRef<[u8]>> ManifestEntryBatchReader<B> {
                 content: manifest_file.content,
                 next_row_id: manifest_file.first_row_id.map(i64::try_from).transpose()?,
             },
+            metadata,
         })
     }
 
     /// Returns the schema of every batch.
     pub fn schema(&self) -> SchemaRef {
         self.inner.schema.clone()
+    }
+
+    /// Returns the manifest's metadata from its file header.
+    pub(crate) fn metadata(&self) -> &ManifestMetadata {
+        &self.metadata
     }
 }
 
@@ -280,11 +287,7 @@ impl<B: AsRef<[u8]>> ManifestListBatchReader<B> {
             })?,
             None => FormatVersion::V1,
         };
-        let schema = Arc::new(schema_to_arrow_schema(
-            &Schema::builder()
-                .with_fields(manifest_file_fields())
-                .build()?,
-        )?);
+        let schema = MANIFEST_LIST_SCHEMA.clone();
         // v1 manifest lists have no content or sequence number columns, which v2+
         // readers read as 0.
         let zero_defaults: &[i32] = match format_version {
@@ -319,6 +322,22 @@ impl<B: AsRef<[u8]>> Iterator for ManifestListBatchReader<B> {
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next_batch(Ok)
     }
+}
+
+/// The schema of every manifest list batch. Converting Iceberg types to Arrow
+/// has no error path, so `unwrap` can't panic.
+static MANIFEST_LIST_SCHEMA: LazyLock<SchemaRef> =
+    LazyLock::new(|| Arc::new(fields_to_arrow_schema(manifest_file_fields()).unwrap()));
+
+/// Converts `fields` to an Arrow schema without building an Iceberg `Schema`,
+/// whose name and ID indexes the readers don't use.
+fn fields_to_arrow_schema(fields: Vec<NestedFieldRef>) -> Result<ArrowSchema> {
+    // `type_to_arrow_type` converts a struct to an Arrow struct.
+    let DataType::Struct(fields) = type_to_arrow_type(&Type::Struct(StructType::new(fields)))?
+    else {
+        unreachable!()
+    };
+    Ok(ArrowSchema::new(fields))
 }
 
 /// Decodes an Avro file in batches and projects them onto `schema`.

@@ -17,7 +17,12 @@
 
 use std::sync::Arc;
 
+use arrow_array::RecordBatch;
+use futures::Stream;
+use futures::stream::iter;
+
 use super::ManifestList;
+use crate::arrow::read_manifest_list;
 use crate::encryption::{EncryptedInputFile, EncryptionManager};
 use crate::error::Result;
 use crate::io::FileIO;
@@ -64,6 +69,24 @@ impl ManifestListReader {
     }
 
     async fn load_uncached(&self) -> Result<ManifestList> {
+        let manifest_list_content = self.read_bytes().await?;
+        ManifestList::parse_with_version(
+            &manifest_list_content,
+            self.table_metadata.format_version(),
+        )
+    }
+
+    /// Returns the manifest list as Arrow batches. The batches are decoded on
+    /// the polling task and are not cached.
+    pub(crate) async fn load_batches(
+        &self,
+    ) -> Result<impl Stream<Item = Result<RecordBatch>> + use<>> {
+        Ok(iter(read_manifest_list(self.read_bytes().await?)?))
+    }
+
+    /// Returns the manifest list's bytes, decrypted when the snapshot has an
+    /// encryption key.
+    async fn read_bytes(&self) -> Result<bytes::Bytes> {
         let manifest_list_content = match self.snapshot.encryption_key_id() {
             Some(key_id) => {
                 let em = self.encryption_manager.as_ref().ok_or_else(|| {
@@ -83,10 +106,7 @@ impl ManifestListReader {
                     .await?
             }
         };
-        ManifestList::parse_with_version(
-            &manifest_list_content,
-            self.table_metadata.format_version(),
-        )
+        Ok(manifest_list_content)
     }
 }
 

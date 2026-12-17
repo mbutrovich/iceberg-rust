@@ -23,7 +23,7 @@ mod context;
 use context::*;
 mod task;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -33,10 +33,11 @@ use futures::stream::BoxStream;
 use futures::{SinkExt, StreamExt, TryStreamExt};
 pub use task::*;
 
-use crate::arrow::{ArrowReaderBuilder, ArrowReaderOptions};
+use crate::arrow::{ArrowReaderBuilder, ArrowReaderOptions, CollectFieldIdVisitor};
 pub use crate::arrow::{ScanMetrics, ScanResult};
 use crate::delete_file_index::DeleteFileIndex;
 use crate::error::invalid_data;
+use crate::expr::visitors::bound_predicate_visitor::visit;
 use crate::expr::visitors::inclusive_metrics_evaluator::InclusiveMetricsEvaluator;
 use crate::expr::{Bind, BoundPredicate, Predicate};
 use crate::io::FileIO;
@@ -184,6 +185,7 @@ pub struct TableScanBuilder<'a> {
     filter: Option<Predicate>,
     concurrency_limit_manifest_entries: usize,
     concurrency_limit_manifest_files: usize,
+    arrow_manifests: bool,
 }
 
 impl<'a> TableScanBuilder<'a> {
@@ -199,7 +201,16 @@ impl<'a> TableScanBuilder<'a> {
             filter: None,
             concurrency_limit_manifest_entries: num_cpus,
             concurrency_limit_manifest_files: num_cpus,
+            // Proof of concept: `ICEBERG_ARROW_MANIFESTS` turns the Arrow path on
+            // by default, so the existing scan tests can run against it.
+            arrow_manifests: std::env::var_os("ICEBERG_ARROW_MANIFESTS").is_some(),
         }
+    }
+
+    /// Plans with the Arrow manifest readers instead of the serde readers.
+    pub fn with_arrow_manifests(mut self, enabled: bool) -> Self {
+        self.arrow_manifests = enabled;
+        self
     }
 
     /// Sets the scan's case sensitivity
@@ -383,6 +394,17 @@ impl<'a> TableScanBuilder<'a> {
         )?;
         let snapshot_bound_predicate =
             bind_scan_predicate(&schema, self.filter.as_ref(), self.case_sensitive)?;
+        let mut stats_field_ids = HashSet::new();
+        if let Some(predicate) = &snapshot_bound_predicate {
+            let mut collector = CollectFieldIdVisitor {
+                field_ids: HashSet::new(),
+            };
+            visit(&mut collector, predicate)?;
+            stats_field_ids = collector.field_ids();
+        }
+        if let Some(columns) = &column_stats_columns {
+            stats_field_ids.extend(columns.iter().map(|(id, _)| *id));
+        }
         let name_mapping = self
             .table
             .metadata()
@@ -418,6 +440,8 @@ impl<'a> TableScanBuilder<'a> {
             unified_partition_type,
             sort_orders,
             column_stats_columns,
+            arrow_manifests: self.arrow_manifests,
+            stats_field_ids: Arc::new(stats_field_ids),
         };
 
         Ok(TableScan {
@@ -454,18 +478,20 @@ pub struct TableScan {
 impl TableScan {
     /// Returns a stream of [`FileScanTask`]s.
     pub async fn plan_files(&self) -> Result<FileScanTaskStream> {
-        self.plan_data_files(|ctx| ctx.into_file_scan_task()).await
+        self.plan_data_files(false, |ctx| ctx.into_file_scan_task())
+            .await
     }
 
     pub(crate) async fn plan_cow_rewrite_files(
         &self,
     ) -> Result<BoxStream<'static, Result<crate::cow_rewrite::CowRewriteFile>>> {
-        self.plan_data_files(|ctx| ctx.into_cow_rewrite_file())
+        self.plan_data_files(true, |ctx| ctx.into_cow_rewrite_file())
             .await
     }
 
     async fn plan_data_files<T, F, Fut>(
         &self,
+        all_stats: bool,
         build_result: F,
     ) -> Result<BoxStream<'static, Result<T>>>
     where
@@ -491,13 +517,22 @@ impl TableScan {
 
         let (delete_file_idx, delete_file_tx) = DeleteFileIndex::new(self.runtime.clone());
 
-        let manifest_list = plan_context.get_manifest_list().await?;
-
         // get the [`ManifestFile`]s from the [`ManifestList`], filtering out any
         // whose partitions cannot match this
         // scan's filter
+        let (manifest_list, arrow_manifest_files) = if plan_context.arrow_manifests {
+            (None, plan_context.arrow_manifest_files().await?)
+        } else {
+            (Some(plan_context.get_manifest_list().await?), Vec::new())
+        };
+        let manifest_files = match &manifest_list {
+            Some(list) => list.entries().iter().collect(),
+            None => arrow_manifest_files.iter().collect(),
+        };
         let manifest_file_contexts = plan_context.build_manifest_file_contexts(
-            manifest_list,
+            manifest_files,
+            plan_context.arrow_manifests,
+            all_stats,
             manifest_entry_data_ctx_tx,
             delete_file_idx.clone(),
             manifest_entry_delete_ctx_tx,
@@ -663,7 +698,9 @@ impl TableScan {
             ));
         }
 
-        if let Some(ref bound_predicates) = manifest_entry_context.bound_predicates {
+        if let Some(ref bound_predicates) = manifest_entry_context.bound_predicates
+            && !manifest_entry_context.prefiltered
+        {
             let BoundPredicates {
                 snapshot_bound_predicate,
                 partition_bound_predicate,
@@ -715,7 +752,9 @@ impl TableScan {
             ));
         }
 
-        if let Some(ref bound_predicates) = manifest_entry_context.bound_predicates {
+        if let Some(ref bound_predicates) = manifest_entry_context.bound_predicates
+            && !manifest_entry_context.prefiltered
+        {
             let expression_evaluator_cache =
                 manifest_entry_context.expression_evaluator_cache.as_ref();
 
@@ -3757,6 +3796,135 @@ mod tests {
             .await
             .unwrap();
         manifest_list.entries()[0].manifest_path.clone()
+    }
+
+    /// A v2 position delete file without `referenced_data_file` applies to one
+    /// data file when its `file_path` bounds are equal. Both readers must keep
+    /// those bounds, although no filter references the `file_path` column.
+    #[tokio::test]
+    async fn test_position_delete_path_bounds_survive_both_readers() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_deadlock_manifests().await;
+        let snapshot = fixture.table.metadata().current_snapshot().unwrap();
+        let list = fixture
+            .table
+            .manifest_list_reader(snapshot)
+            .load()
+            .await
+            .unwrap();
+        let data_manifest = list
+            .entries()
+            .iter()
+            .find(|file| file.content == crate::spec::ManifestContentType::Data)
+            .unwrap()
+            .clone();
+
+        let target = format!("{}/3.parquet", fixture.table_location);
+        let bounds = HashMap::from([(
+            crate::metadata_columns::RESERVED_FIELD_ID_DELETE_FILE_PATH,
+            Datum::string(&target),
+        )]);
+        let mut writer = ManifestWriterBuilder::new(
+            fixture.next_manifest_file(),
+            Some(snapshot.snapshot_id()),
+            fixture.table.metadata().current_schema().clone(),
+            fixture
+                .table
+                .metadata()
+                .default_partition_spec()
+                .as_ref()
+                .clone(),
+        )
+        .build_v2_deletes();
+        writer
+            .add_entry(
+                ManifestEntry::builder()
+                    .status(ManifestStatus::Added)
+                    .data_file(
+                        DataFileBuilder::default()
+                            .partition_spec_id(0)
+                            .content(DataContentType::PositionDeletes)
+                            .file_path(format!("{}/path-del.parquet", fixture.table_location))
+                            .file_format(DataFileFormat::Parquet)
+                            .file_size_in_bytes(100)
+                            .record_count(1)
+                            .partition(Struct::from_iter([Some(Literal::long(100))]))
+                            .lower_bounds(bounds.clone())
+                            .upper_bounds(bounds)
+                            .build()
+                            .unwrap(),
+                    )
+                    .build(),
+            )
+            .unwrap();
+        let delete_manifest = writer.write_manifest_file().await.unwrap();
+
+        let output = fixture
+            .table
+            .file_io()
+            .new_output(snapshot.manifest_list())
+            .unwrap()
+            .writer()
+            .await
+            .unwrap();
+        let mut writer = ManifestListWriter::v2(
+            output,
+            snapshot.snapshot_id(),
+            snapshot.parent_snapshot_id(),
+            snapshot.sequence_number(),
+        );
+        writer
+            .add_manifests([data_manifest, delete_manifest].into_iter())
+            .unwrap();
+        writer.close().await.unwrap();
+        let table = Table::builder()
+            .metadata(fixture.table.metadata().clone())
+            .identifier(fixture.table.identifier().clone())
+            .file_io(fixture.table.file_io().clone())
+            .runtime(test_runtime())
+            .disable_cache()
+            .build()
+            .unwrap();
+
+        for arrow in [false, true] {
+            let tasks: Vec<_> = table
+                .scan()
+                .with_arrow_manifests(arrow)
+                .build()
+                .unwrap()
+                .plan_files()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(tasks.len(), 10, "arrow: {arrow}");
+            let with_deletes: Vec<_> = tasks
+                .iter()
+                .filter(|task| !task.deletes().is_empty())
+                .map(|task| task.data_file_path())
+                .collect();
+            assert_eq!(with_deletes, [target.as_str()], "arrow: {arrow}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_manifest_list_batches_match_structs() {
+        let mut fixture = TableTestFixture::new();
+        fixture.setup_manifest_files().await;
+        let snapshot = fixture.table.metadata().current_snapshot().unwrap();
+        let list_reader = fixture.table.manifest_list_reader(snapshot);
+        let list = list_reader.load().await.unwrap();
+
+        let batches: Vec<_> = list_reader
+            .load_batches()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let rows: usize = batches.iter().map(|batch| batch.num_rows()).sum();
+        assert_eq!(rows, list.entries().len());
     }
 
     #[tokio::test]

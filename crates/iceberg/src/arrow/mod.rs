@@ -29,6 +29,7 @@ pub(crate) mod delete_filter;
 
 mod int96;
 mod manifest;
+pub(crate) mod manifest_convert;
 mod manifest_filter;
 pub use manifest::{
     ManifestEntryBatchReader, ManifestListBatchReader, read_manifest_entries, read_manifest_list,

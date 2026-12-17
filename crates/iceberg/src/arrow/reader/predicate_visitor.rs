@@ -43,12 +43,12 @@ use crate::expr::{BoundPredicate, BoundReference};
 use crate::spec::{Datum, Literal, PartitionSpec, Schema, Struct};
 
 /// A visitor to collect field ids from bound predicates.
-pub(super) struct CollectFieldIdVisitor {
-    pub(super) field_ids: HashSet<i32>,
+pub(crate) struct CollectFieldIdVisitor {
+    pub(crate) field_ids: HashSet<i32>,
 }
 
 impl CollectFieldIdVisitor {
-    pub(super) fn field_ids(self) -> HashSet<i32> {
+    pub(crate) fn field_ids(self) -> HashSet<i32> {
         self.field_ids
     }
 }
